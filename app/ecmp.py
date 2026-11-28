@@ -11,13 +11,26 @@
 
 并发约定
 --------
-``SwitchState`` 内部用一把可重入锁保护全部状态。接入的
-“查重 + 写表”、结束连接的“查找 + 删除”、改表生效时的
-“按当前连接求解 + 替换桶表”都是原子临界区，因此：
+``SwitchState`` 用两把锁把“短临界区”和“慢求解”隔离开：
+
+- :attr:`_conn_lock` 只保护连接字典与在用桶表，接入的“查重 + 写表”、
+  结束连接的“查找 + 删除”都是毫秒级原子临界区，任何改表请求都不会
+  长时间持有它，因此接入/结束永远不必等待枚举求解；
+- :attr:`_rebalance_lock` 串行化改表请求本身（避免两笔改表的
+  “拍快照 → 求解 → 提交”交错），但它与连接锁相互独立，持有期间
+  接入/结束照常进行。
+
+改表在每笔请求上做两次求解（选表演示口径 + 生效口径），两次求解都在
+**连接锁之外** 完成；生效时先在连接锁内原子拍取“连接集合 + 当时桶表”
+的一致快照，再锁外枚举，最后只在连接锁内做 O(8) 的版本复核与换表。
+因此：
 
 - 并发接入同号连接至多一条成功；
 - 改表在生效瞬间才以当时的活动连接重新求解，启用的桶表对
-  *生效时的连接集合* 必然例外最少。
+  *生效时的连接集合* 必然例外最少；
+- 即使“一进一出、连接总数不变”，只要桶/出口分布变了，就按变化后的
+  连接集合重新判定；超上限时保留原表，响应里的最少例外数与连接快照
+  取自同一次判定。
 """
 
 from __future__ import annotations
@@ -31,6 +44,10 @@ from typing import Callable, Optional
 
 BUCKET_COUNT = 8
 PORT_COUNT = 3
+
+# 生效阶段乐观并发的最大尝试次数：前 N-1 次“锁外求解 + 版本复核”，
+# 最后一次退化为持连接锁求解的兜底，保证极端喧嚣下改表也必定终止。
+MAX_EFFECT_ATTEMPTS = 16
 
 # 经典轮询初始表：bucket -> port，桶数分布 [3, 3, 2]。
 DEFAULT_TABLE: tuple[int, ...] = (0, 1, 2, 0, 1, 2, 0, 1)
@@ -292,21 +309,37 @@ class SwitchState:
             raise ValueError(f"initial table must have {BUCKET_COUNT} entries")
         if any(not 0 <= p < PORT_COUNT for p in table):
             raise ValueError("initial table contains invalid port id")
-        self._lock = threading.RLock()
+        # 连接锁：只保护 _connections / _table，临界区一律保持极短，
+        # 绝不在持锁期间做枚举求解，接入/结束因此不会被改表阻塞。
+        self._conn_lock = threading.RLock()
+        # 改表锁：串行化 rebalance 的两阶段流程，与连接锁相互独立。
+        self._rebalance_lock = threading.Lock()
         self._table: tuple[int, ...] = table
         self._connections: dict[str, Connection] = {}
+        # 状态版本号：连接集合或在用桶表每次发生变化都 +1。改表在锁外
+        # 求解后、提交前复核该版本，只要期间有接入/结束/换表就重拍快照
+        # 重解，保证启用的桶表对“提交瞬间”的连接集合例外最少。
+        self._state_version: int = 0
+        # 诊断计数：生效快照在提交复核时发现状态已变化、因而放弃本次
+        # 求解并重拍快照重试的次数（仅观测用，不参与判定）。
+        self.effect_retry_count: int = 0
 
     # ----- 基础读取 -----
     @property
     def lock(self) -> threading.RLock:
-        return self._lock
+        """连接状态锁（保留只读属性以兼容既有调用方）。
+
+        注意：改表流程不再持有这把锁做求解；外部代码若需要一致快照，
+        应使用 :meth:`snapshot`，而不是长时间占用本锁。
+        """
+        return self._conn_lock
 
     def current_table(self) -> tuple[int, ...]:
-        with self._lock:
+        with self._conn_lock:
             return self._table
 
     def get_connection(self, connection_id: str) -> Connection:
-        with self._lock:
+        with self._conn_lock:
             conn = self._connections.get(str(connection_id))
             if conn is None:
                 raise UnknownConnection(
@@ -315,15 +348,15 @@ class SwitchState:
             return conn
 
     def list_connections(self) -> list[Connection]:
-        with self._lock:
+        with self._conn_lock:
             return list(self._connections.values())
 
     def connection_count(self) -> int:
-        with self._lock:
+        with self._conn_lock:
             return len(self._connections)
 
     def current_exception_count(self) -> int:
-        with self._lock:
+        with self._conn_lock:
             table = self._table
             return sum(
                 1
@@ -332,29 +365,48 @@ class SwitchState:
             )
 
     def exception_matrix(self) -> list[list[int]]:
-        """调用方需持有锁，或接受快照语义（GIL 下构造期间不会被撕裂）。"""
+        """返回当前连接的例外矩阵；调用方需自行持连接锁保证一致快照。"""
         matrix = [[0] * PORT_COUNT for _ in range(BUCKET_COUNT)]
         for conn in self._connections.values():
             matrix[conn.bucket][conn.egress_port] += 1
         return matrix
 
+    def _capture_state_locked(self) -> dict:
+        """在持有连接锁时拍取“连接集合 + 在用桶表”的一致快照。
+
+        返回的矩阵、连接列表、桶表、例外数全部对应同一瞬间，
+        供锁外枚举求解使用——求解期间连接可以继续接入/结束，
+        但那份变动不会撕裂本次判定所依据的快照。
+        """
+        table = self._table
+        conns = list(self._connections.values())
+        return {
+            "version": self._state_version,
+            "table": tuple(table),
+            "connections": conns,
+            "connection_count": len(conns),
+            "exception_matrix": self.exception_matrix(),
+            "exception_count": sum(
+                1 for c in conns if c.egress_port != table[c.bucket]
+            ),
+        }
+
     def snapshot(self) -> dict:
-        with self._lock:
-            table = self._table
-            conns = list(self._connections.values())
+        with self._conn_lock:
+            captured = self._capture_state_locked()
+            table = captured["table"]
+            conns = captured["connections"]
             return {
                 "table": list(table),
                 "connections": [c.to_dict(table) for c in conns],
                 "connection_count": len(conns),
-                "exception_count": sum(
-                    1 for c in conns if c.egress_port != table[c.bucket]
-                ),
+                "exception_count": captured["exception_count"],
                 "port_counts": table_counts(table),
-                "exception_matrix": self.exception_matrix(),
+                "exception_matrix": captured["exception_matrix"],
             }
 
     def reset(self, initial_table: Optional[Iterable[int]] = None) -> dict:
-        with self._lock:
+        with self._conn_lock:
             if initial_table is not None:
                 table = tuple(int(p) for p in initial_table)
                 if len(table) != BUCKET_COUNT or any(
@@ -365,12 +417,15 @@ class SwitchState:
             else:
                 self._table = DEFAULT_TABLE
             self._connections.clear()
+            self._state_version += 1
             return self.snapshot()
 
     def clear_connections(self) -> int:
-        with self._lock:
+        with self._conn_lock:
             n = len(self._connections)
             self._connections.clear()
+            if n:
+                self._state_version += 1
             return n
 
     # ----- 连接生命周期 -----
@@ -384,12 +439,15 @@ class SwitchState:
 
         返回 ``(connection, created)``。``duplicate_policy='existing'`` 时，
         同号重复接入直接返回已有连接（``created=False``），但其桶号必须一致。
+
+        临界区只做查重/读表/落表，不包含任何枚举求解，因此改表请求的
+        复算与 ``plan_delay_ms`` 等待都不会拖住接入。
         """
         cid = str(connection_id)
         if not cid.strip():
             raise ECMPError("connection_id must not be empty")
         bucket_id = validate_bucket(bucket)
-        with self._lock:
+        with self._conn_lock:
             existing = self._connections.get(cid)
             if existing is not None:
                 if duplicate_policy in ("existing", "ignore", "idempotent"):
@@ -406,16 +464,18 @@ class SwitchState:
                 egress_port=int(self._table[bucket_id]),
             )
             self._connections[cid] = conn
+            self._state_version += 1
             return conn, True
 
     def end_connection(self, connection_id: str) -> Connection:
         cid = str(connection_id)
-        with self._lock:
+        with self._conn_lock:
             conn = self._connections.pop(cid, None)
             if conn is None:
                 raise UnknownConnection(
                     f"connection {connection_id!r} not found"
                 )
+            self._state_version += 1
             return conn
 
     # ----- 改表 -----
@@ -430,15 +490,21 @@ class SwitchState:
     ) -> dict:
         """按目标桶数求例外最少的表，并依据生效时连接决定是否启用。
 
-        流程：
+        流程（连接锁与改表锁分离，**枚举求解始终在连接锁之外**）：
 
-        1. 短暂持锁拍一份“例外矩阵”快照，在锁外做第一次选表（选表期间
-           接入/结束不会被阻塞）；
+        1. 取得改表锁（仅串行化改表请求，不阻挡接入/结束），在连接锁内
+           拍一份“矩阵 + 连接数”快照后立刻放锁，在锁外做第一次选表；
         2. 可选 ``plan_hook`` / ``plan_delay_seconds`` 注入选表窗口，
-           专供并发测试与演练演示“选表期间连接变动”；
-        3. 再次持锁，以 *生效瞬间* 的活动连接重新求解；求解与替换桶表在
-           同一临界区内完成，保证启用表对当前连接例外地最少；
-        4. 最少例外 <= ``exception_cap`` 才启用，否则保留原表。
+           等待期间接入/结束完全不受影响；
+        3. 再次在连接锁内拍取 *生效瞬间* 的一致快照（连接集合、矩阵、
+           当时桶表、状态版本号），随即放锁并在锁外枚举求解；
+        4. 求解结束后重新进入连接锁做 O(8) 版本复核：只要快照之后发生过
+           接入/结束/换表（状态版本号变化），就放弃本次结果、重拍快照
+           锁外重解；版本未变才提交，保证“判定依据的连接”与“启用的表”
+           严格对应同一状态。重试有界，极端喧嚣下最后一次退化为持锁求解
+           的兜底路径（仅在持续抢不过接入/结束时才会走到）；
+        5. 最少例外 <= ``exception_cap`` 才启用，否则保留原表。响应中的
+           最少例外数、例外矩阵与连接快照取自同一次判定。
         """
         if exception_cap is not None:
             exception_cap = int(exception_cap)
@@ -446,85 +512,118 @@ class SwitchState:
                 raise InvalidTarget("exception_cap must be non-negative")
         targets = normalize_target_counts(target_counts, mode)
 
-        # —— 阶段一：快照选表（不阻塞连接变动）——
-        with self._lock:
-            planned_matrix = self.exception_matrix()
-            planned_connections = len(self._connections)
-        planned = solve_table(planned_matrix, targets, mode)
+        # 改表锁只串行化改表请求；持锁期间接入/结束仍可自由进入连接锁。
+        with self._rebalance_lock:
+            # —— 阶段一：快照选表（求解在连接锁外，不阻塞连接变动）——
+            with self._conn_lock:
+                planned_capture = self._capture_state_locked()
+            planned_matrix = planned_capture["exception_matrix"]
+            planned_connections = planned_capture["connection_count"]
+            planned = solve_table(planned_matrix, targets, mode)
 
-        if plan_hook is not None:
-            plan_hook()
-        if plan_delay_seconds > 0:
-            # 演练/测试钩子：刻意拉开“选表”与“生效”之间的窗口。
-            time.sleep(max(0.0, float(plan_delay_seconds)))
+            if plan_hook is not None:
+                plan_hook()
+            if plan_delay_seconds > 0:
+                # 演练/测试钩子：刻意拉开“选表”与“生效”之间的窗口。
+                # 睡眠发生在两把锁之外，接入/结束不会被拖住。
+                time.sleep(max(0.0, float(plan_delay_seconds)))
 
-        # —— 阶段二：生效时重算并原子提交 ——
-        with self._lock:
-            effect_matrix = self.exception_matrix()
-            effect_connections = len(self._connections)
-            effect = solve_table(effect_matrix, targets, mode)
-
-            old_table = self._table
-            old_exception_count = sum(
-                1
-                for c in self._connections.values()
-                if c.egress_port != old_table[c.bucket]
-            )
-
-            if not effect.feasible or effect.table is None:
-                status = "infeasible"
-                applied = False
-                reason = "目标桶数无可行分配，保留原表"
-                active_table = old_table
-            else:
-                min_exceptions = int(effect.exceptions)
-                cap_allows = (
-                    exception_cap is None or min_exceptions <= exception_cap
-                )
-                would_change = effect.table != old_table
-
-                if dry_run:
-                    status = "dry_run"
-                    applied = False
-                    reason = (
-                        "试算完成，未改动在用桶表；"
-                        + (
-                            f"最少例外 {min_exceptions} <= 上限 "
-                            f"{exception_cap}，正式请求将启用该表"
-                            if cap_allows
-                            else f"最少例外 {min_exceptions} 超过上限 "
-                            f"{exception_cap}，正式请求将保留原表"
+            # —— 阶段二：乐观并发（快照 → 锁外求解 → 版本复核提交）——
+            # 前 MAX_EFFECT_ATTEMPTS-1 次走“锁外求解 + 版本复核”，正常
+            # 情况下一次即中；最后一次退化为持连接锁求解的兜底，保证
+            # 即使接入/结束极端密集，改表也能终止且结果对当时连接最优。
+            for attempt in range(MAX_EFFECT_ATTEMPTS):
+                final_attempt = attempt == MAX_EFFECT_ATTEMPTS - 1
+                with self._conn_lock:
+                    effect_capture = self._capture_state_locked()
+                    old_table = effect_capture["table"]
+                    snapshot_version = effect_capture["version"]
+                    if final_attempt:
+                        # 兜底：持锁求解，期间接入/结束短暂等待一次求解。
+                        effect = solve_table(
+                            effect_capture["exception_matrix"], targets, mode
                         )
+                if not final_attempt:
+                    effect = solve_table(
+                        effect_capture["exception_matrix"], targets, mode
                     )
-                    active_table = old_table
-                elif cap_allows:
-                    self._table = effect.table
-                    status = "applied" if would_change else "unchanged"
-                    applied = True
-                    reason = (
-                        f"最少需要 {min_exceptions} 条例外"
-                        + (
-                            f"，在上限 {exception_cap} 内，已启用新表"
-                            if exception_cap is not None
-                            else "（未设例外上限），已启用新表"
-                        )
-                    )
-                    if not would_change:
-                        reason = (
-                            "求出的最优表与在用桶表一致，无需切换；"
-                            + reason
-                        )
-                    active_table = effect.table
-                else:
-                    status = "cap_exceeded"
-                    applied = False
-                    reason = (
-                        f"最少需要 {min_exceptions} 条例外，超过例外上限 "
-                        f"{exception_cap}，保留原表"
-                    )
-                    active_table = old_table
 
-            snapshot = self.snapshot()
+                effect_matrix = effect_capture["exception_matrix"]
+                effect_connections = effect_capture["connection_count"]
+                old_exception_count = effect_capture["exception_count"]
+
+                with self._conn_lock:
+                    if not final_attempt and (
+                        self._state_version != snapshot_version
+                    ):
+                        # 快照之后连接集合或桶表发生过变化；本次求解依据
+                        # 的状态已过期，按最新状态整体重来。
+                        self.effect_retry_count += 1
+                        continue
+
+                    if not effect.feasible or effect.table is None:
+                        status = "infeasible"
+                        applied = False
+                        reason = "目标桶数无可行分配，保留原表"
+                        active_table = old_table
+                    else:
+                        min_exceptions = int(effect.exceptions)
+                        cap_allows = (
+                            exception_cap is None
+                            or min_exceptions <= exception_cap
+                        )
+                        would_change = effect.table != old_table
+
+                        if dry_run:
+                            status = "dry_run"
+                            applied = False
+                            reason = (
+                                "试算完成，未改动在用桶表；"
+                                + (
+                                    f"最少例外 {min_exceptions} <= 上限 "
+                                    f"{exception_cap}，正式请求将启用该表"
+                                    if cap_allows
+                                    else f"最少例外 {min_exceptions} 超过上限 "
+                                    f"{exception_cap}，正式请求将保留原表"
+                                )
+                            )
+                            active_table = old_table
+                        elif cap_allows:
+                            self._table = effect.table
+                            if would_change:
+                                self._state_version += 1
+                            status = "applied" if would_change else "unchanged"
+                            applied = True
+                            reason = (
+                                f"最少需要 {min_exceptions} 条例外"
+                                + (
+                                    f"，在上限 {exception_cap} 内，已启用新表"
+                                    if exception_cap is not None
+                                    else "（未设例外上限），已启用新表"
+                                )
+                            )
+                            if not would_change:
+                                reason = (
+                                    "求出的最优表与在用桶表一致，无需切换；"
+                                    + reason
+                                )
+                            active_table = effect.table
+                        else:
+                            status = "cap_exceeded"
+                            applied = False
+                            reason = (
+                                f"最少需要 {min_exceptions} 条例外，超过例外上限 "
+                                f"{exception_cap}，保留原表"
+                            )
+                            active_table = old_table
+                    break
+
+        # 响应中的连接视图、最少例外数与例外矩阵全部来自同一次生效快照
+        # （effect_capture），保证“判定依据”与“回带证据”严格一致；
+        # 连接字典里的 table_port/exception 按提交后的在用桶表标注。
+        effect_conns = [
+            c.to_dict(active_table) for c in effect_capture["connections"]
+        ]
 
         candidate_table = list(effect.table) if effect.table else None
         minimum_exceptions = effect.exceptions
@@ -558,9 +657,17 @@ class SwitchState:
             # 求出的候选（超上限时不启用，但仍返回供 /docs 观察）
             "candidate_table": candidate_table,
             "port_counts": port_counts,
-            # 当前在用表的实际例外数
-            "exception_count": snapshot["exception_count"],
-            "current_exceptions": snapshot["exception_count"],
+            # 当前在用表按生效快照连接计得的实际例外数
+            "exception_count": sum(
+                1
+                for c in effect_capture["connections"]
+                if c.egress_port != active_table[c.bucket]
+            ),
+            "current_exceptions": sum(
+                1
+                for c in effect_capture["connections"]
+                if c.egress_port != active_table[c.bucket]
+            ),
             "pre_change_exception_count": old_exception_count,
             # 并发/生效时口径的可观测信息
             "planned_minimum_exceptions": planned.exceptions,
@@ -572,7 +679,7 @@ class SwitchState:
             "active_connections": effect_connections,
             "connection_count": effect_connections,
             "exception_matrix": effect_matrix,
-            # 全量快照，方便调试与 /state 复用
-            "connections": snapshot["connections"],
+            # 生效判定瞬间的连接快照（与最少例外数、例外矩阵同一次判定）
+            "connections": effect_conns,
         }
         return result

@@ -376,3 +376,163 @@ def test_plan_window_changes_effect_decision(http: httpx.Client, live_server):
     assert body["applied"] is False
     assert body["status"] == "cap_exceeded"
     assert body["in_use_table"] == [1] * 8
+
+
+# --------------------------------------------------------------------------- #
+# 6) 多笔带 plan_delay_ms 的试算并发，不得阻塞接入/结束（阻塞二，HTTP 口径）
+# --------------------------------------------------------------------------- #
+def test_parallel_delayed_trials_do_not_block_attach_and_end(
+    http: httpx.Client, live_server
+):
+    reset(http, table=[0, 1, 2, 0, 1, 2, 0, 1])
+    for cid, b in (("hold-0", 0), ("hold-1", 1), ("victim", 3)):
+        r = http.post(
+            "/connections", json={"connection_id": cid, "bucket": b}
+        )
+        assert r.status_code == 201
+
+    n_trials = 6
+    delay_ms = 800
+    barrier = threading.Barrier(n_trials)
+
+    def trial(_):
+        barrier.wait()
+        with httpx.Client(base_url=live_server, timeout=30.0) as client:
+            return client.post(
+                "/rebalance",
+                json={
+                    "target_counts": [4, 2, 2],
+                    "dry_run": True,
+                    "plan_delay_ms": delay_ms,
+                },
+            ).status_code
+
+    with ThreadPoolExecutor(max_workers=n_trials) as pool:
+        futures = [pool.submit(trial, i) for i in range(n_trials)]
+
+        # 等试算全部进入选表/延迟窗口
+        time.sleep(0.3)
+
+        # 窗口内的接入与结束必须在远小于 delay_ms 的时间内完成，
+        # 证明延迟等待与复算都不占用连接锁。
+        t0 = time.time()
+        r = http.post(
+            "/connections", json={"connection_id": "during-trial", "bucket": 2}
+        )
+        attach_elapsed = time.time() - t0
+        assert r.status_code == 201, r.text
+
+        t1 = time.time()
+        r = http.delete("/connections/victim")
+        end_elapsed = time.time() - t1
+        assert r.status_code == 200, r.text
+
+        codes = [f.result(timeout=30) for f in futures]
+
+    assert codes == [200] * n_trials
+    assert attach_elapsed < delay_ms / 1000.0 / 2, attach_elapsed
+    assert end_elapsed < delay_ms / 1000.0 / 2, end_elapsed
+
+    # dry_run 不应改动在用桶表；窗口内接入的连接已固化、结束的已删除
+    table = http.get("/table").json()
+    assert table["in_use_table"] == [0, 1, 2, 0, 1, 2, 0, 1]
+    assert table["active_connections"] == 3
+    assert http.get("/connections/during-trial").status_code == 200
+    assert http.get("/connections/victim").status_code == 404
+
+
+# --------------------------------------------------------------------------- #
+# 7) 阻塞一（HTTP 口径）：复算期间接入/结束可即时完成
+# --------------------------------------------------------------------------- #
+def test_rebalance_recompute_window_allows_attach_and_end(
+    http: httpx.Client, live_server
+):
+    reset(http, table=[1] * 8)
+    for b in range(8):
+        r = http.post(
+            "/connections", json={"connection_id": f"base-{b}", "bucket": b}
+        )
+        assert r.status_code == 201
+
+    # 用一笔较长延迟的正式改表占据服务端；其生效复算在旧实现里持锁，
+    # 新实现里接入/结束只需短临界区。
+    with httpx.Client(base_url=live_server, timeout=30.0) as bg_client:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            future = pool.submit(
+                bg_client.post,
+                "/rebalance",
+                json={
+                    "target_counts": [4, 2, 2],
+                    "exception_cap": 100,
+                    "plan_delay_ms": 800,
+                },
+            )
+            time.sleep(0.3)  # 进入延迟窗口
+
+            t0 = time.time()
+            r = http.post(
+                "/connections",
+                json={"connection_id": "late-attach", "bucket": 0},
+            )
+            attach_elapsed = time.time() - t0
+            assert r.status_code == 201, r.text
+            assert r.json()["egress_port"] == 1  # 固化为改表前的端口
+
+            t1 = time.time()
+            r = http.delete("/connections/base-7")
+            end_elapsed = time.time() - t1
+            assert r.status_code == 200, r.text
+
+            resp = future.result(timeout=20)
+
+    assert resp.status_code == 200
+    # 两次连接操作都应在 800ms 窗口的一半时间内返回
+    assert attach_elapsed < 0.4, attach_elapsed
+    assert end_elapsed < 0.4, end_elapsed
+
+    body = resp.json()
+    # 生效快照必须反映窗口内的一进一出：仍为 8 条连接
+    assert body["effect_connections"] == 8
+    # 新接入连接的固化出口保持为 1，不随改表漂移
+    detail = http.get("/connections/late-attach").json()
+    assert detail["egress_port"] == 1
+
+
+# --------------------------------------------------------------------------- #
+# 8) 一进一出、总数不变：HTTP 端到端按变化后连接翻转上限判定
+# --------------------------------------------------------------------------- #
+def test_equal_count_swap_flips_cap_decision_over_http(http: httpx.Client):
+    reset(http, table=[1] * 8)
+    http.post("/connections", json={"connection_id": "A", "bucket": 0})
+    http.post("/connections", json={"connection_id": "B", "bucket": 1})
+    targets = [4, 1, 3]
+
+    first = http.post(
+        "/rebalance", json={"target_counts": targets, "exception_cap": 0}
+    ).json()
+    assert first["effect_connections"] == 2
+    assert first["minimum_exceptions"] == 1
+    assert first["status"] == "cap_exceeded"
+    assert first["in_use_table"] == [1] * 8
+
+    # 一进一出，连接总数仍为 2，但两条连接都落在 bucket0
+    assert http.delete("/connections/B").status_code == 200
+    r = http.post(
+        "/connections", json={"connection_id": "C", "bucket": 0}
+    )
+    assert r.status_code == 201
+    assert http.get("/connections").json().__len__() == 2
+
+    second = http.post(
+        "/rebalance", json={"target_counts": targets, "exception_cap": 0}
+    ).json()
+    assert second["effect_connections"] == 2
+    assert second["minimum_exceptions"] == 0
+    assert second["status"] == "applied"
+    assert second["in_use_table"] == second["candidate_table"]
+
+    # 响应内的最少例外数与连接快照自洽（同一次判定）
+    scored = score_table_against_connections(
+        second["candidate_table"], second["connections"]
+    )
+    assert scored == 0 == second["minimum_exceptions"]
